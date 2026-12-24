@@ -1,5 +1,43 @@
 ## Changelog
 
+- v6.4
+
+  - Changed
+
+    - Pin `requests-file` to `1.5.1` in `requirements.txt`. Later versions don't work with Jython, which stopped `tldextract` from loading on new installs. Thanks to [zsirfoka](https://github.com/zsirfoka) for the pull request.
+    - BUG FIX: Parameters in nested objects weren't being found when the `Javascript variables and constants` option is selected. This was broken in v6.1. Things that aren't names are now ignored, e.g. `123`, `...r`, `-webkit-gradient` and `navigator.userAgent`.
+    - BUG FIX: Domains that weren't in quotes, e.g. `<b>cdn.example.com</b>`, weren't being found. This was broken in v6.1.
+    - BUG FIX: Many potential parameters in responses were missed depending on the characters around them, e.g. in `/index.php?page=home` and `/view?page=1`.
+    - BUG FIX: A "sus" parameter Issue was only raised for the first URL a parameter was found on, and not for any other URL or host. It's now raised once per parameter for each URL.
+    - BUG FIX: If GAP was cancelled while an Issue was being raised, no more Issues were raised until GAP was reloaded.
+    - BUG FIX: Selecting a sub folder or endpoint in the Site Map tree could find nothing, because the `/` after the port number was removed from the URL.
+    - BUG FIX: A problem with one request or response could stop the whole run and leave GAP disabled. The problem is now written to the Errors tab, and GAP carries on with the rest. Errors raised by the Burp API are now caught too.
+    - BUG FIX: Occasionally, the list of targets was cleared just after a run started, so nothing was found.
+    - BUG FIX: The `Stop words` field wasn't being used. Only the default list was.
+    - BUG FIX: Words with digits found in responses were always excluded, even if `Include words with digits?` was selected. They are now included if they have a number at the start or end, e.g. `oauth2`, because others are usually random strings. A singular or plural isn't created for words with digits.
+    - BUG FIX: The saved `Create lowercase words?` option was used for `Include IMG ALT attribute?` instead when GAP was loaded.
+    - BUG FIX: Links with characters that aren't ASCII were dropped. They are now URL encoded, and a domain with them is shown as the `xn--` version so that it can be requested.
+    - BUG FIX: Words with accented letters were being split up, e.g. `Café` was added as `Caf`. They are now URL encoded, e.g. `Caf%C3%A9`. Responses are now decoded using the character set in the `Content-Type` header, or UTF-8 if there isn't one.
+    - BUG FIX: Get links to source maps from `//# sourceMappingURL` comments. Also, the link from a `SourceMap` header was added a second time with a carriage return on the end.
+    - BUG FIX: Get links like `api/user.php?id=1` that have a path and query string, but don't start with `/`.
+    - BUG FIX: Responses over 50KB could give a few links that were cut short.
+    - BUG FIX: A long string without any dots could take minutes to search for links.
+    - BUG FIX: Links from the Site Map were included depending on the content type of the previous response instead of their own, so some pages were missed and some images were included.
+    - BUG FIX: `In scope only` removed links that were in scope if only `https` was added to the scope.
+    - BUG FIX: Responses without a `Content-Type` header were ignored. The file extension is now used to decide whether to check them.
+    - BUG FIX: Get the name and id of input fields when the tag is split over many lines, the values aren't in quotes, or the HTML is built in a script.
+    - BUG FIX: Get words from the titles of `<link>` tags.
+    - BUG FIX: Ignore `Disallow`, `Sitemap`, etc. in `robots.txt` when they have capital letters.
+    - BUG FIX: If more than one target was run with `Show origin` selected, the origin was written on a different line in the file for each target.
+    - BUG FIX: If more than one request for the same host was run, the file for that host only had what was found for one of them.
+    - BUG FIX: Correct the number of params, links and words shown in some cases, e.g. after clearing the link filter, or when nothing is found.
+    - BUG FIX: The value for `Show query string with value` wasn't saved, and changing it had no effect until GAP was run again.
+    - BUG FIX: `Restore defaults` didn't reset `Link exclusions` or `Show contextual help`.
+    - BUG FIX: Correct the singular or plural of words like `ties`, `video` and `famous`.
+    - Ignore upper and lower case when checking for "sus" parameters, e.g. `SAMLResponse`.
+    - Remove code and data in scripts that was shown as a link because it looks like a domain, e.g. `http://console.info`, `http://this.items.at`, or `http://Amman.JP` from a list of time zones.
+    - Remove the details of using `Ctrl` to remove the logo from `README.md` and `GAP Help.md`. This hasn't been possible since v4.6.
+
 - v6.3
 
   - Changed

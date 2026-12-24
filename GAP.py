@@ -9,7 +9,7 @@ Get full instructions at https://github.com/xnl-h4ck3r/GAP-Burp-Extension/blob/m
 Good luck and good hunting! If you really love the tool (or any others), or they helped you find an awesome bounty, consider BUYING ME A COFFEE! (https://ko-fi.com/xnlh4ck3r) (I could use the caffeine!)
 """
 
-VERSION = "6.3"
+VERSION = "6.4"
 
 _debug = False
 
@@ -45,7 +45,7 @@ from javax.swing import (
 )
 from javax.swing.event import DocumentListener
 from java.util import ArrayList
-from urlparse import urlparse
+from urlparse import urlparse, urljoin
 from java.io import PrintWriter, File
 from java.awt import (
     Color,
@@ -59,8 +59,10 @@ from java.awt import (
     Toolkit,
 )
 from java.awt.event import KeyListener, MouseListener, ItemListener, MouseEvent
-from java.net import URL, URI
-from java.lang import System
+from java.net import URL, URI, IDN
+
+# In Jython, "except Exception" does NOT catch errors raised by Java (e.g. by the Burp API), so they need to be caught too
+from java.lang import System, Exception as JavaException
 from javax.imageio import ImageIO
 from java.awt.datatransfer import StringSelection, Clipboard
 from java.util.concurrent import Executors, TimeUnit
@@ -616,8 +618,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         self.susParamText = set()
         self.susParamIssue = set()
         self.raisedIssues = set()
-        self.txtParamQuery = ""
-        self.txtParamQuerySus = ""
+        self.issueHosts = set()
         self.countParam = 0
         self.countParamUnique = 0
         self.countParamSus = 0
@@ -630,7 +631,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         self.word_list = set()
         self.wordUrl_list = set()
         self.countWordUnique = 0
-        self.lstStopWords = {}
+        self.lstStopWords = set()
         callbacks.setExtensionName("GAP")
         callbacks.registerContextMenuFactory(self)
         callbacks.registerScopeChangeListener(self.scopeChanged)
@@ -657,18 +658,37 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
         # Compile the link regex
         self.REGEX_LINKS = re.compile(
-            r"(?:(?<=^)|(?<=\"|'|\n|\r|\s))(((?:[a-zA-Z]{1,10}:\/\/|\/\/)([^\"'\/\s]{1,255}\.[a-zA-Z]{2,24}|localhost)[^\"'\n\s]{0,255})|((?:#?\/|\.\.\/|\.\/)[^\"'><,;| *()(%%$^\/\\\[\]][^\"'><,;|()\s]{1,255})|([a-zA-Z0-9_\-\/]{1,}\/[a-zA-Z0-9_\-\/\.]{1,255}\.(?:[a-zA-Z]{1,4}"
+            r"(?:(?<=^)|(?<=\"|'|\n|\r|\s))(((?:[a-zA-Z]{1,10}:\/\/|\/\/)([^\"'\/\s]{1,255}\.[a-zA-Z]{2,24}|localhost)[^\"'\n\s]{0,255})|((?:#?\/|\.\.\/|\.\/)[^\"'><,;| *()(%%$^\/\\\[\]][^\"'><,;|()\s]{1,255})|([a-zA-Z0-9_\-\/]{1,}\/[a-zA-Z0-9_\-\/\.]{1,255}\.(?:[a-zA-Z]{1,4}|"
             + self.LINK_REGEX_NONSTANDARD_FILES
-            + ")(?:[\?|\/][^\"|']{0,1000}|))|([a-zA-Z0-9_\-\.]{1,255}\.(?:"
+            + ")(?:[\?\/][^\"|'\s]{0,1000}|))|([a-zA-Z0-9_\-\.]{1,255}\.(?:"
             + LINK_REGEX_FILES
-            + ")(?:\?[^\"|^']{0,255}|)))(?=$|\"|'|\n|\r|\s)|(?<=^Disallow:\s)[^\$\n]{0,500}|(?<=^Allow:\s)[^\$\n]{0,500}|(?<= Domain\=)[^\";']{0,500}|(?<=\<)https?:\/\/[^>\n]{0,1000}|(\"|\')([A-Za-z0-9_-]+\/)+[A-Za-z0-9_-]+(\.[A-Za-z0-9]{2,}|\/?(\?|\#)[A-Za-z0-9_\-&=\[\]]{0,500})(\"|\')|(?<=\<Key\>)[^\<]{1,500}\<\/Key\>",
+            + ")(?:\?[^\"|^']{0,255}|)))(?=$|\"|'|\n|\r|\s)|(?<=^Disallow:\s)[^\$\n]{0,500}|(?<=^Allow:\s)[^\$\n]{0,500}|(?<= Domain\=)[^\";']{0,500}|(?<=\<)https?:\/\/[^>\n]{0,1000}|(\"|')([A-Za-z0-9_-]+\/)+[A-Za-z0-9_-]+(\.[A-Za-z0-9]{2,}|\/?(\?|\#)[A-Za-z0-9_\-&=\[\]]{0,500})(\"|')|(?<=\<Key\>)[^\<]{1,500}\<\/Key\>",
             re.IGNORECASE,
         )
 
         # Compile the extra links regex
+        # The response is searched as UTF-8 bytes, so \x80-\xbf and \xc3-\xd4 are the bytes that make up the letters of
+        # Latin, Greek and Cyrillic alphabets, e.g. for this%C3%A4test.com
+        # It can only start at the beginning of a domain, otherwise a long string without any dots takes minutes to search
+        # It can't be followed by an open bracket, because that is a function in a script, e.g. items.at(0)
         self.REGEX_LINKS_EXTRA = re.compile(
-            r"(?:[a-zA-Z0-9%\u0080-\uFFFF_-]+\.){0,5}[a-zA-Z0-9%\u0080-\uFFFF_-]+\.[a-zA-Z]{2,24}(?:\/[^\s\"'<>()\[\]{}]{0,500})?",
-            re.IGNORECASE,
+            r"(?<![a-zA-Z0-9%\x80-\xbf\xc3-\xd4_-])(?:[a-zA-Z0-9%\x80-\xbf\xc3-\xd4_-]+\.){0,5}[a-zA-Z0-9%\x80-\xbf\xc3-\xd4_-]+\.[a-zA-Z]{2,24}(?![a-zA-Z(])(?:\/[^\s\"'<>()\[\]{}]{0,500})?"
+        )
+        # What is found above that is code or data in a script and not a domain. It starts with this, self or window, has capital letters
+        # at the end (e.g. Amman.JP from a list of time zones), or is camel case (e.g. myModule.info). Domains like HackerOne.com are kept
+        self.REGEX_NOTLINK = re.compile(
+            r"^(?:this|self|window)\.|^[^\/]*\.[a-z]*[A-Z][^\/.]*(?:\/|$)|^(?:[^\/]*\.)?[a-z]+[A-Z]"
+        )
+        # The start of what is found above that isn't part of a domain, i.e. up to an encoded ASCII character like %20 or punctuation like a curly quote (%E2%80%9C), or part of a character like a curly quote
+        self.REGEX_NOTDOMAIN = re.compile(
+            r"^(?:.*(?:%[0-7][0-9a-fA-F]|%[cC]2%[89abAB][0-9a-fA-F]|%[eE]2(?:%[89abAB][0-9a-fA-F]){2})|[\x80-\xbf]+)"
+        )
+
+        # Regex for characters that need to be URL encoded, and to split a link in to scheme, host and the rest
+        self.REGEX_NONASCII = re.compile(r"[^\x00-\x7f]")
+        self.REGEX_LINKPARTS = re.compile(
+            r"^((?:[a-zA-Z][a-zA-Z0-9+.-]{0,20}:)?\/\/)([^\/?#]{1,1000})(.*)$",
+            re.DOTALL,
         )
 
         # Compile the regex for getting potential endpoints built in JS
@@ -697,14 +717,14 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
         # Regex for HTML input fields
         self.REGEX_HTMLINP = re.compile(
-            r"<(input|textarea|select|button)(.*?)>", re.IGNORECASE
+            r"<(input|textarea|select|button)(\s[^>]{0,5000})>", re.IGNORECASE
         )
         self.REGEX_HTMLINP_NAME = re.compile(
-            r"(?<=\sname)[\s]{0,10}\=[\s]{0,10}(\"|')(.{0,1000}?)(?=(\"|\'))",
+            r"(?<=\sname)[\s]{0,10}\=[\s]{0,10}(?:\\{0,2}(\"|')(.{0,1000}?)(?=(\"|'))|[^\s\"'>\\]{1,1000})",
             re.IGNORECASE,
         )
         self.REGEX_HTMLINP_ID = re.compile(
-            r"(?<=\sid)[\s]{0,10}\=[\s]{0,10}(\"|')(.{0,1000}?)(?=(\"|'))",
+            r"(?<=\sid)[\s]{0,10}\=[\s]{0,10}(?:\\{0,2}(\"|')(.{0,1000}?)(?=(\"|'))|[^\s\"'>\\]{1,1000})",
             re.IGNORECASE,
         )
 
@@ -713,8 +733,28 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             r"(?<=SourceMap\:\s).{0,1000}?(?=\n)", re.IGNORECASE
         )
 
-        # Regex for Potential Words
-        self.REGEX_WORDS = re.compile(r"(?<![\/])\b\w{3,}\b(?![\/])")
+        # Regex for the sourceMappingURL comment in a script
+        self.REGEX_SOURCEMAPURL = re.compile(
+            r"[#@]\s{0,10}sourceMappingURL\s{0,10}=\s{0,10}([^\s\"'*]{1,1000})",
+            re.IGNORECASE,
+        )
+
+        # Regex for Potential Words. As well as A-Z, include the letters of other Latin, Greek and Cyrillic alphabets
+        wordChars = r"\w" + unichr(0xC0) + "-" + unichr(0x52F)
+        self.REGEX_WORDS = re.compile(
+            r"(?<![\/"
+            + wordChars
+            + r"])["
+            + wordChars
+            + r"]{3,}(?![\/"
+            + wordChars
+            + r"])"
+        )
+        # Words with digits that are likely to be a real word with a number at the start or end, e.g. oauth2, Web3 or hacker101.
+        # Responses can have thousands of random IDs and tokens that would be included as words otherwise
+        self.REGEX_WORDDIGITS = re.compile(
+            r"^\d{0,4}(?:[a-z]{3,}|[A-Z]{3,}|[A-Z]{1,2}[a-z]{2,})\d{0,4}$"
+        )
         self.REGEX_WORDSUB = re.compile(
             r"\"|%22|<|%3c|>|%3e|\(|%28|\)|%29|\s|%20", re.IGNORECASE
         )
@@ -722,7 +762,6 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         # Regex for standard port
         self.REGEX_PORT80 = re.compile(r":80[^0-9]")
         self.REGEX_PORT443 = re.compile(r":443[^0-9]")
-        self.REGEX_PORTSUB = re.compile(r":80[^0-9]|:443[^0-9]")
         self.REGEX_PORTSUB80 = re.compile(r":80")
         self.REGEX_PORTSUB443 = re.compile(r":443")
 
@@ -732,9 +771,10 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         # Regex for param keys
         self.REGEX_PARAMKEYS = re.compile(r"(?<=\?|&)[^\=\&\n].{0,1000}?(?=\=|&|\n)")
 
-        # Regex for parameters
+        # Regex for parameters, e.g. ?param= or &param= including when those characters are encoded
+        # It must not be preceded by another & (e.g. a&&b=) or followed by another = (e.g. b==)
         self.REGEX_PARAMSPOSSIBLE = re.compile(
-            r"(?<=[^\&|%26|\&amp;|\&?#0?38;|\u0026|\\u0026|\\\\u0026|\\x26|\x26])(\?|%3f|\&?#0?63;|\u003f|\\u003f|\\\\u003f|\&|%26|\&amp;|\&?#0?38;|\u0026|\\u0026|\\\\u0026|\\x26|%3d|\&?#0?61;|\u003d|\\u003d|\\\\u003d|\\x3d|\&quot;|\&?#0?34;|\u0022|\\u0022|\\\\u0022|\&#0?39;)[a-z0-9_\-]{3,}(\=|%3d|\&?#0?61;|\u003d|\\u003d|\\\\u003d|\x3d|\\x3d)(?=[^\=|%3d|\&?#0?61;|\u003d|\\u003d|\\\\u003d|\x3d|\\x3d])",
+            r"(?<!\&)(?<!%26)(?<!\&amp;)(?<!\&#38;)(?<!\&#038;)(?<!\\u0026)(?<!\\x26)(\?|%3f|\&?#0?63;|\\{0,2}u003f|\&|%26|\&amp;|\&?#0?38;|\\{0,2}u0026|\\x26|%3d|\&?#0?61;|\\{0,2}u003d|\\x3d|\&quot;|\&?#0?34;|\\{0,2}u0022|\&#0?39;)[a-z0-9_\-]{3,}(\=|%3d|\&?#0?61;|\\{0,2}u003d|\\x3d)(?!\=|%3d|\&?#0?61;|\\{0,2}u003d|\\x3d)",
             re.IGNORECASE,
         )
         self.REGEX_PARAMSSUB = re.compile(
@@ -754,8 +794,14 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             r"(?s)(^|\s?)(JSON\.stringify\(|dataLayer\.push\(|(var|let|const)\s{1,10}[\$A-Za-z0-9-_\[\]]{1,1000}\s{0,10}=)\s{0,10}\{"
         )
         self.REGEX_JSNESTEDPARAM = re.compile(
-            r"\s{0.10}('|\"|\[])?[A-Za-z0-9-_\.]{1,1000}('|\"|\])?\s{0,10}\:"
+            r"\s{0,10}('|\"|\[])?[A-Za-z0-9-_\.]{1,1000}('|\"|\])?\s{0,10}\:"
         )
+
+        # What a name in a Javascript object can look like. It can only have a - or . in it if it's in quotes. Names that start with
+        # anything else are possible, but they are things like "-webkit-gradient" and not parameters
+        self.REGEX_JSNAME = re.compile(r"^(?:[A-Za-z_]\w*|(['\"])[A-Za-z_][\w.-]*\1)$")
+        # What comes before something that looks like a name but isn't, e.g. foo in: x ? foo : bar, or: case foo:
+        self.REGEX_NOTJSNAME = re.compile(r"(?:\?|\bcase)\s*$")
 
         # Regex for Request parameters
         self.REGEX_PARAMSJSON = re.compile(r"{\"[^\}]+}")
@@ -783,13 +829,6 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
         # Regex for sus params
         self.REGEX_SUSPARAM = re.compile("^[A-Za-z0-9_-]{1,500}$")
-
-        # Make the Stop Word set and make all lower case
-        try:
-            self.lstStopWords = set(word.lower() for word in DEFAULT_STOP_WORDS.split(","))
-        except Exception as e:
-            self._stderr.println("registerExtenderCallbacks 1")
-            self._stderr.println(e)
 
         # Create the UI part of GAP
         self._createUI()
@@ -894,7 +933,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 "If checked, all words with the ALT attribute of IMG tags will be considered."
             )
             self.cbWordDigits.setToolTipText(
-                "If un-checked, then any words with numeric digits will be excluded from output."
+                "If un-checked, then any words with numeric digits will be excluded from output.\nIf checked, words in responses are only included if they have a number at the start or end, e.g. oauth2, because others are usually random strings."
             )
             self.lblWordsLength.setToolTipText(
                 "The minimum and maximum length of words that will be output.\nMinimum should be at least 3."
@@ -1427,7 +1466,6 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         self.txtParamsOnly = ""
         self.txtParamsSusWithURL = ""
         self.txtParamsSusOnly = ""
-        self.txtParamsQuery = ""
 
         # Initialise text fields to hold variations of outWordList JTextArea
         self.txtWordsWithURL = ""
@@ -2125,6 +2163,12 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         else:
             self.inSaveDir.setEnabled(False)
 
+    def countLines(self, text):
+        """
+        The number of lines in the text. JTextArea.getLineCount says there is 1 line when it is empty
+        """
+        return text.count("\n") + 1 if text else 0
+
     def changeParamDisplay(self, e=None):
         """
         The Parameter event called when the "Show origin", "Show sus" or "Show query string with value" checkbox is changed
@@ -2145,53 +2189,15 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                     self.cbShowQueryString.setSelected(False)
                 else:
                     if self.cbShowQueryString.isSelected():
+                        # Build a list of parameters in a concatenated string with unique values
                         if self.cbShowSusParams.isSelected():
-                            if (
-                                self.txtParamQuerySus == ""
-                                or self.txtParamQuerySus.startswith(
-                                    "NO PARAMETERS FOUND"
-                                )
-                            ):
-                                index = 0
-                                paramQuery = ""
-                                self.outParamQuery.text = "UPDATING..."
-                                for param in sorted(self.paramSus_list):
-                                    self.checkIfCancel()
-                                    # Build a list of parameters in a concatenated string with unique values
-                                    paramQuery = (
-                                        paramQuery
-                                        + param.split("  [")[0]
-                                        + "="
-                                        + self.inQueryStringVal.text
-                                        + str(index)
-                                        + "&"
-                                    )
-                                    index += 1
-                                self.txtParamQuerySus = paramQuery.rstrip("&")
-                            self.outParamQuery.text = self.txtParamQuerySus
+                            params = [p.split("  [")[0] for p in self.paramSus_list]
                         else:
-                            # Set the values if not already set
-                            if (
-                                self.txtParamQuery == ""
-                                or self.txtParamQuery.startswith("NO PARAMETERS FOUND")
-                            ):
-                                index = 0
-                                paramQuery = ""
-                                self.outParamQuery.text = "UPDATING..."
-                                for param in sorted(self.param_list):
-                                    self.checkIfCancel()
-                                    # Build a list of parameters in a concatenated string with unique values
-                                    paramQuery = (
-                                        paramQuery
-                                        + param
-                                        + "="
-                                        + self.inQueryStringVal.text
-                                        + str(index)
-                                        + "&"
-                                    )
-                                    index += 1
-                                self.txtParamQuery = paramQuery.rstrip("&")
-                            self.outParamQuery.text = self.txtParamQuery
+                            params = self.param_list
+                        self.outParamQuery.text = "&".join(
+                            param + "=" + self.inQueryStringVal.text + str(index)
+                            for index, param in enumerate(sorted(params))
+                        )
 
                         self.scroll_outParamList.setViewportView(self.outParamQuery)
 
@@ -2282,7 +2288,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             else:
                 self.lblWordList.text = (
                     "Words found - "
-                    + str(self.outWordList.getLineCount())
+                    + str(self.countLines(self.txtWordsOnly))
                     + " filtered:"
                 )
 
@@ -2323,7 +2329,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             else:
                 self.lblLinkList.text = (
                     "Potential links found - "
-                    + str(self.outLinkList.getLineCount())
+                    + str(self.countLines(self.outLinkList.text))
                     + " filtered:"
                 )
 
@@ -2664,7 +2670,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                         self.outLinkList.text = self.txtLinksOnly
 
                 # Display the number of unique or filtered links, depending on the filters in place
-                if str(self.countLinkUnique) == str(self.outLinkList.text.count("\n")):
+                if self.countLinkUnique == self.countLines(self.outLinkList.text):
                     self.lblLinkList.text = (
                         "Potential links found - "
                         + str(self.countLinkUnique)
@@ -2673,7 +2679,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 else:
                     self.lblLinkList.text = (
                         "Potential links found - "
-                        + str(self.outLinkList.text.count("\n"))
+                        + str(self.countLines(self.outLinkList.text))
                         + " filtered:"
                     )
 
@@ -2914,6 +2920,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 "paramXmlResponse": self.cbParamXMLResponse.isSelected(),
                 "paramInputField": self.cbParamInputField.isSelected(),
                 "paramJSVars": self.cbParamJSVars.isSelected(),
+                "queryStringVal": self.inQueryStringVal.text,
                 "saveDir": self.inSaveDir.text,
                 "paramFromLinks": self.cbParamFromLinks.isSelected(),
                 "exclusionsEnabled": self.cbExclusions.isSelected(),
@@ -3136,9 +3143,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 except:
                     self.cbWordImgAlt.setSelected(True)
                 try:
-                    self.cbWordImgAlt.setSelected(config["wordLower"])
+                    self.cbWordLower.setSelected(config["wordLower"])
                 except:
-                    self.cbWordImgAlt.setSelected(True)
+                    self.cbWordLower.setSelected(True)
                 try:
                     self.inWordsMinLen.text = config["wordMinLen"]
                 except:
@@ -3219,6 +3226,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         self.cbParamJSVars.setSelected(False)
         self.inSaveDir.text = self.getDefaultSaveDirectory()
         self.cbParamFromLinks.setSelected(False)
+        self.cbExclusions.setSelected(True)
         self.inExclusions.text = DEFAULT_EXCLUSIONS
         self.cbShowParamOrigin.setSelected(False)
         self.cbShowLinkOrigin.setSelected(False)
@@ -3244,7 +3252,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         self.inWordsMinLen.text = "3"
         self.inWordsMaxlen.text = DEFAULT_MAX_WORD_LEN
         self.inStopWords.text = DEFAULT_STOP_WORDS
-        self.saveConfig
+        self.cbToolTips.setSelected(True)
 
     def createMenuItems(self, context):
         """
@@ -3271,6 +3279,10 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             self.checkLinkPrefix()
             # Update enabled state of link prefix text field
             self.updateLinkPrefixState()
+            # Make the Stop Word set from what is in the "Stop words" field, all lower case
+            self.lstStopWords = set(
+                word.strip().lower() for word in self.inStopWords.text.split(",")
+            )
 
             # If the user has run GAP, but it is already running then cancel the previous run
             if not self.flagCANCEL and self.btnCancel.text.find("CANCEL GAP") >= 0:
@@ -3296,9 +3308,6 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             self.txtParamsWithURL = ""
             self.txtParamsSusOnly = ""
             self.txtParamsSusWithURL = ""
-            self.txtParamsQuery = ""
-            self.txtParamQuery = ""
-            self.txtParamQuerySus = ""
             self.link_list.clear()
             self.linkInScope_list.clear()
             self.linkUrl_list.clear()
@@ -3358,9 +3367,6 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             if _debug:
                 print("menuGAP_clicked thread started")
 
-            # Clean up
-            self.roots.clear()
-
         except Exception as e:
             self._stderr.println("menuGAP_clicked 1")
             self._stderr.println(e)
@@ -3386,7 +3392,8 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                     if self.currentReqResp.isResponse():
 
                         # If it is content-type we want to process then carry on
-                        if self.currentContentTypeInclude:
+                        # self.currentContentTypeInclude can't be used because it's still for the previous response at this point
+                        if self.includeContentType():
 
                             # Only process links that are in scope
                             if self.isLinkInScope(url):
@@ -3508,10 +3515,8 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                     print("Current request: " + url)
 
             # Check if contentType is included to use at various stages later
-            if self.currentReqResp.getResponseContentType() != "":
-                self.currentContentTypeInclude = self.includeContentType()
-            else:
-                self.currentContentTypeInclude = False
+            # If the response has no Content-Type, this will just depend on the file extension
+            self.currentContentTypeInclude = self.includeContentType()
 
             # If Parameters are enabled
             if self.cbParamsEnabled.isSelected():
@@ -3554,9 +3559,102 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 if self.cbWordsEnabled.isSelected():
                     self.getResponseWords()
 
-        except Exception as e:
+        except CancelGAPRequested:
+            raise
+        except (Exception, JavaException) as e:
             self._stderr.println("processMessage 1")
             self._stderr.println(e)
+
+    def getSiteMapRoot(self, url):
+        """
+        Get the URL to search the Site Map for. The standard port needs to be removed because _callbacks.getSiteMap fails with older versions of Burp if it's there.
+        If it's just a host, then remove the trailing slash too
+        """
+        root = self.removeStdPort(url)
+        if urlparse(root).path == "/" and root.endswith("/"):
+            root = root[:-1]
+        return root
+
+    def getSiteMapMessages(self, root):
+        """
+        Get all the Site Map messages for a root. If there are none, try again with the standard port in case Burp needs it
+        """
+        messages = self._callbacks.getSiteMap(root)
+        if not messages:
+            parts = urlparse(root)
+            port = {"http": ":80", "https": ":443"}.get(parts.scheme)
+            if port and parts.port is None:
+                messages = self._callbacks.getSiteMap(
+                    root.replace(parts.netloc, parts.netloc + port, 1)
+                )
+        return messages or []
+
+    def processSiteMapMessage(self, http_message, root):
+        """
+        Process a message from the Site Map. If there's an error, report it and carry on with the other messages
+        """
+        try:
+            # Only process if the request is in scope
+            if self._callbacks.isInScope(http_message.getUrl()):
+
+                # Get the current request/response details
+                self.currentReqResp = ReqResp(http_message, self._helpers, self._stderr)
+
+                if self.currentReqResp.isRequest():
+
+                    # Get the links from the site map if the option is selected
+                    if (
+                        self.cbLinksEnabled.isSelected()
+                        and self.cbSiteMapEndpoints.isSelected()
+                    ):
+                        self.getSiteMapLinks()
+
+                    # will scrape the same URL multiple times if the site map has stored multiple instances
+                    # the site map stores multiple instances if it detects differences, so this is desirable
+                    rooturl = urlparse(root)
+                    responseurl = urlparse(self.currentReqResp.getRequestUrl())
+                    if rooturl.hostname == responseurl.hostname:
+
+                        # Process the message if in scope
+                        self.processMessage()
+
+        except CancelGAPRequested:
+            raise
+        except (Exception, JavaException) as e:
+            self._stderr.println("processSiteMapMessage 1")
+            self._stderr.println(e)
+        self.currentReqResp = None
+
+    def processSelectedMessage(self, http_message):
+        """
+        Process a message selected anywhere other than the Site Map tree. If there's an error, report it and carry on with the other messages
+        """
+        try:
+            # Get the current request/response details
+            self.currentReqResp = ReqResp(http_message, self._helpers, self._stderr)
+
+            if self.currentReqResp.isRequest():
+                root = self.currentReqResp.getRequestUrl()
+                self.roots.add(root)
+                prefix = urlparse(root).scheme + "://" + urlparse(root).netloc
+                self.allScopePrefixes.add(prefix)
+
+                # Get the links from the site map if the option is selected
+                if (
+                    self.cbLinksEnabled.isSelected()
+                    and self.cbSiteMapEndpoints.isSelected()
+                ):
+                    self.getSiteMapLinks()
+
+                # Process the message
+                self.processMessage()
+
+        except CancelGAPRequested:
+            raise
+        except (Exception, JavaException) as e:
+            self._stderr.println("processSelectedMessage 1")
+            self._stderr.println(e)
+        self.currentReqResp = None
 
     def doEverythingProfile(self):
         """
@@ -3618,11 +3716,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
                 for http_message in allMessages:
                     if http_message.getUrl() is not None:
-                        # Need to strip the port from the URL before searching because it _callbacks.getSiteMap fails with older versions of Burp if you don't
-                        target = self.REGEX_PORTSUB.sub(
-                            "", http_message.getUrl().toString()
+                        self.roots.add(
+                            self.getSiteMapRoot(http_message.getUrl().toString())
                         )
-                        self.roots.add(target)
                     self.checkIfCancel()
 
                 # If specified to prefix using targets, then get all roots for prefixing
@@ -3651,7 +3747,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                     # Get all the messages for the current root
                     self.txtDebug.text = "Getting messages for root: " + root
                     self.txtDebugDetail.text = ""
-                    allMessages = self._callbacks.getSiteMap(root)
+                    allMessages = self.getSiteMapMessages(root)
 
                     # Change the Progress bar
                     noOfMsgs = len(allMessages)
@@ -3670,39 +3766,12 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                         self.progBar.setString(str(index) + "/" + str(noOfMsgs))
                         self.checkIfCancel()
 
-                        # Only process if the request is in scope
-                        if self._callbacks.isInScope(http_message.getUrl()):
-
-                            # Get the current request/response details
-                            self.currentReqResp = ReqResp(
-                                http_message, self._helpers, self._stderr
-                            )
-
-                            if self.currentReqResp.isRequest():
-
-                                # Get the links from the site map if the option is selected
-                                if (
-                                    self.cbLinksEnabled.isSelected()
-                                    and self.cbSiteMapEndpoints.isSelected()
-                                ):
-                                    self.getSiteMapLinks()
-
-                                # will scrape the same URL multiple times if the site map has stored multiple instances
-                                # the site map stores multiple instances if it detects differences, so this is desirable
-                                rooturl = urlparse(root)
-                                responseurl = urlparse(
-                                    self.currentReqResp.getRequestUrl()
-                                )
-                                if rooturl.hostname == responseurl.hostname:
-
-                                    # Process the message if in scope
-                                    self.processMessage()
-
-                            self.currentReqResp = None
+                        self.processSiteMapMessage(http_message, root)
 
             else:
 
                 # Change the Progress bar
+                ALL_ROOTS = self.roots
                 noOfMsgs = len(allMessages)
                 self.progBar.setValue(0)
                 self.progBar.setMaximum(noOfMsgs)
@@ -3716,29 +3785,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                     self.progBar.setString(str(index) + "/" + str(noOfMsgs))
                     self.checkIfCancel()
 
-                    # Get the current request/response details
-                    self.currentReqResp = ReqResp(
-                        http_message, self._helpers, self._stderr
-                    )
-                    root = self.currentReqResp.getRequestUrl()
-                    self.roots.add(root)
-                    ALL_ROOTS = self.roots
-                    prefix = urlparse(root).scheme + "://" + urlparse(root).netloc
-                    self.allScopePrefixes.add(prefix)
-
-                    if self.currentReqResp.isRequest():
-
-                        # Get the links from the site map if the option is selected
-                        if (
-                            self.cbLinksEnabled.isSelected()
-                            and self.cbSiteMapEndpoints.isSelected()
-                        ):
-                            self.getSiteMapLinks()
-
-                        # Process the message
-                        self.processMessage()
-
-                    self.currentReqResp = None
+                    self.processSelectedMessage(http_message)
 
             # Change the Progress bar
             self.progBar.setValue(0)
@@ -3775,56 +3822,40 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
         except CancelGAPRequested as e:
             # The user pressed the CANCEL GAP button
-            self.flagCANCEL = False
             if _debug:
                 print("doEverything GAP cancelled")
-            self.setTabTitle("GAP")
-            self.btnCancel.setEnabled(False)
-            self.btnCancel.setText("  CANCELLED   ")
-            IS_RUNNING = False
-            if (
-                self.lblParamList.text.find("UPDATING") >= 0
-                or self.lblParamList.text.find("SEARCHING") >= 0
-                or self.lblParamList.text.find("PROCESSING") >= 0
-            ):
-                self.lblParamList.text = "Potential params found - CANCELLED"
-            if (
-                self.lblLinkList.text.find("UPDATING") >= 0
-                or self.lblLinkList.text.find("SEARCHING") >= 0
-                or self.lblLinkList.text.find("PROCESSING") >= 0
-            ):
-                self.lblLinkList.text = "Potential links found - CANCELLED"
-            if (
-                self.lblWordList.text.find("UPDATING") >= 0
-                or self.lblWordList.text.find("SEARCHING") >= 0
-                or self.lblWordList.text.find("PROCESSING") >= 0
-            ):
-                self.lblWordList.text = "Words found - CANCELLED"
-            if self.outParamList.text in (
-                "SEARCHING...",
-                "UPDATING...",
-                "PROCESSING...",
-            ):
-                self.outParamList.text = "CANCELLED"
-            if self.outLinkList.text in (
-                "SEARCHING...",
-                "UPDATING...",
-                "PROCESSING...",
-            ):
-                self.outLinkList.text = "CANCELLED"
-            if self.outWordList.text in (
-                "SEARCHING...",
-                "UPDATING...",
-                "PROCESSING...",
-            ):
-                self.outWordList.text = "CANCELLED"
+            self.runStopped("CANCELLED", "CANCELLED")
 
-        except Exception as e:
+        except (Exception, JavaException) as e:
             self._stderr.println("doEverything 1")
             self._stderr.println(e)
+            self.runStopped(
+                "FAILED",
+                "FAILED\n\nSee the Errors tab of the GAP extension for details.",
+            )
 
         # Re-enable all fields now the run has finished
         self.setEnabledAll(True)
+
+    def runStopped(self, status, message):
+        """
+        Reset the GAP tab when a run ends early, because it was cancelled or because of an error
+        """
+        global IS_RUNNING
+        IS_RUNNING = False
+        self.flagCANCEL = False
+        self.setTabTitle("GAP")
+        self.btnCancel.setEnabled(False)
+        self.btnCancel.setText("  " + status + "   ")
+        for label, output, caption in (
+            (self.lblParamList, self.outParamList, "Potential params found - "),
+            (self.lblLinkList, self.outLinkList, "Potential links found - "),
+            (self.lblWordList, self.outWordList, "Words found - "),
+        ):
+            if any(x in label.text for x in ("UPDATING", "SEARCHING", "PROCESSING")):
+                label.text = caption + status
+            if output.text in ("SEARCHING...", "UPDATING...", "PROCESSING..."):
+                output.text = message
 
     def btnCancel_clicked(self, e=None):
         """
@@ -4049,10 +4080,15 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                             try:
                                 # If a URL contains invalid characters then Burp raises an error for some reason when _callbacks.isInScope is done, and it can't be caught, so check it's valid
                                 if self.REGEX_VALIDHOST.search(urlHost) is not None:
-                                    inScope = self._callbacks.isInScope(oUrl)
+                                    # Also check https:// in case that is all that was added to the scope
+                                    inScope = self._callbacks.isInScope(
+                                        oUrl
+                                    ) or self._callbacks.isInScope(
+                                        URL("https://" + host)
+                                    )
                                 else:
                                     inScope = True
-                            except Exception as e:
+                            except (Exception, JavaException) as e:
                                 # Report as being inScope because we can't be sure if it is or not, but we can include just in case
                                 inScope = True
                     except Exception as e:
@@ -4182,13 +4218,13 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                     if self.cbShowSusParams.isSelected():
                         self.lblParamList.text = (
                             "Potential params found - "
-                            + str(self.countParamUnique)
+                            + str(self.countParamSusUnique)
                             + " unique:"
                         )
                     else:
                         self.lblParamList.text = (
                             "Potential params found - "
-                            + str(self.countParamSusUnique)
+                            + str(self.countParamUnique)
                             + " unique:"
                         )
                 else:
@@ -4284,7 +4320,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 else:
                     self.lblLinkList.text = (
                         "Potential links found - "
-                        + str(self.outLinkList.getLineCount())
+                        + str(self.countLines(self.outLinkList.text))
                         + " filtered:"
                     )
 
@@ -4379,7 +4415,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                     else:
                         self.lblWordList.text = (
                             "Words found - "
-                            + str(self.outWordList.getLineCount())
+                            + str(self.countLines(self.txtWordsOnly))
                             + " filtered:"
                         )
 
@@ -4407,6 +4443,37 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
         # Change progress bar
         self.progBar.setValue(self.progBar.getValue() + 1)
+
+    def getLinesByTarget(self, text, showOrigin):
+        """
+        Get the lines to write to the file of each target. The text has lines of "finding  [origin]", where origin is the URL it was found on, or GAP if it applies to all of them.
+        There is one file per host, so roots that have the same host (e.g. requests from Proxy History) are put together.
+        Returns a dictionary of a root for each host, and the set of lines for it. Hosts with nothing found are left out.
+        """
+        hosts = {}
+        for root in self.roots:
+            hosts.setdefault(self.getTarget(root), root)
+        targets = {}
+        for line in text.splitlines():
+            self.checkIfCancel()
+            finding, _, origin = line.rpartition("  [")
+            origin = origin[:-1]
+            if origin == "GAP":
+                roots = hosts.values()
+            else:
+                roots = [hosts[x] for x in (self.getTarget(origin),) if x in hosts]
+            for root in roots:
+                targets.setdefault(root, set()).add(
+                    finding + " [" + origin + "]" if showOrigin else finding
+                )
+        return targets
+
+    def getTarget(self, url):
+        """
+        The scheme and host of a URL, which is what is used for the name of the output files
+        """
+        parts = urlparse(url)
+        return parts.scheme, parts.hostname
 
     def fileWriteParams(self):
         """
@@ -4470,46 +4537,17 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                                     self._stderr.println("fileWriteParams 3")
                                     self._stderr.println(e)
                     else:
-                        for root in self.roots:
-                            fileText = ""
-                            # Just get list of params for the root
+                        targets = self.getLinesByTarget(
+                            self.txtParamsWithURL, showParamOrigin
+                        )
+                        for root, lines in targets.items():
                             self.checkIfCancel()
-                            try:
-                                for param in self.txtParamsWithURL.encode(
-                                    "UTF-8"
-                                ).splitlines():
-                                    self.checkIfCancel()
-                                    if "[" + root in param or "[GAP]" in param:
-                                        if showParamOrigin:
-                                            fileText = (
-                                                fileText
-                                                + param.replace("  ", " ")
-                                                + "\n"
-                                            )
-                                        else:
-                                            fileText = (
-                                                fileText + param.split("  [")[0] + "\n"
-                                            )
-
-                            except Exception as e:
-                                self._stderr.println("fileWriteParams 4")
-                                self._stderr.println(e)
-
-                            # Write params to file if there were any
-                            if fileText != "":
-                                fileText = "\n".join(sorted(set(fileText.split())))
-                                fileName = os.path.expanduser(
-                                    self.getFilePath(root) + "_params.txt"
-                                )
-                                self.txtDebug.text = "Writing file " + fileName
-                                with open(fileName, "w") as f:
-                                    try:
-                                        f.write(fileText)
-                                        f.write("\n".encode("UTF-8"))
-                                        f.close
-                                    except Exception as e:
-                                        self._stderr.println("fileWriteParams 5")
-                                        self._stderr.println(e)
+                            fileName = os.path.expanduser(
+                                self.getFilePath(root) + "_params.txt"
+                            )
+                            self.txtDebug.text = "Writing file " + fileName
+                            with open(fileName, "w") as f:
+                                f.write("\n".join(sorted(lines)).encode("UTF-8") + "\n")
 
         except IOError as e:
             self._stderr.println(
@@ -4614,67 +4652,19 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                                     self._stderr.println("fileWriteLinks 3")
                                     self._stderr.println(e)
                     else:
-                        for root in self.roots:
-                            fileText = ""
-                            # Just get list of links for the root
+                        if inScopeOnly:
+                            text = self.txtLinksWithURLInScopeOnly
+                        else:
+                            text = self.txtLinksWithURL
+                        targets = self.getLinesByTarget(text, showLinkOrigin)
+                        for root, lines in targets.items():
                             self.checkIfCancel()
-                            try:
-                                if inScopeOnly:
-                                    for line in self.txtLinksWithURLInScopeOnly.encode(
-                                        "UTF-8"
-                                    ).splitlines():
-                                        self.checkIfCancel()
-                                        if "[" + root in line or "[GAP]" in line:
-                                            if self.cbShowLinkOrigin.isSelected():
-                                                fileText = (
-                                                    fileText
-                                                    + line.replace("  ", " ")
-                                                    + "\n"
-                                                )
-                                            else:
-                                                fileText = (
-                                                    fileText
-                                                    + line.split("  [")[0]
-                                                    + "\n"
-                                                )
-                                else:
-                                    for line in self.txtLinksWithURL.encode(
-                                        "UTF-8"
-                                    ).splitlines():
-                                        self.checkIfCancel()
-                                        if "[" + root in line or "[GAP]" in line:
-                                            if showLinkOrigin:
-                                                fileText = (
-                                                    fileText
-                                                    + line.replace("  ", " ")
-                                                    + "\n"
-                                                )
-                                            else:
-                                                fileText = (
-                                                    fileText
-                                                    + line.split("  [")[0]
-                                                    + "\n"
-                                                )
-
-                            except Exception as e:
-                                self._stderr.println("fileWriteLinks 4")
-                                self._stderr.println(e)
-
-                            # Write links to file if there were any
-                            if fileText != "":
-                                fileText = "\n".join(sorted(set(fileText.split())))
-                                fileName = os.path.expanduser(
-                                    self.getFilePath(root) + "_links.txt"
-                                )
-                                self.txtDebug.text = "Writing file " + fileName
-                                with open(fileName, "w") as f:
-                                    try:
-                                        f.write(fileText)
-                                        f.write("\n".encode("UTF-8"))
-                                        f.close
-                                    except Exception as e:
-                                        self._stderr.println("fileWriteLinks 5")
-                                        self._stderr.println(e)
+                            fileName = os.path.expanduser(
+                                self.getFilePath(root) + "_links.txt"
+                            )
+                            self.txtDebug.text = "Writing file " + fileName
+                            with open(fileName, "w") as f:
+                                f.write("\n".join(sorted(lines)).encode("UTF-8") + "\n")
 
         except IOError as e:
             self._stderr.println(
@@ -4757,48 +4747,20 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                                         self._stderr.println("fileWriteWords 3")
                                         self._stderr.println(e)
                         else:
-                            for root in self.roots:
-                                fileText = ""
-                                # Just get list of words for the root
+                            targets = self.getLinesByTarget(
+                                self.txtWordsWithURL, showWordOrigin
+                            )
+                            for root, lines in targets.items():
                                 self.checkIfCancel()
-                                try:
-                                    for word in self.txtWordsWithURL.encode(
-                                        "UTF-8"
-                                    ).splitlines():
-                                        self.checkIfCancel()
-                                        if "[" + root in word or "[GAP]" in word:
-                                            if showWordOrigin:
-                                                fileText = (
-                                                    fileText
-                                                    + word.replace("  ", " ")
-                                                    + "\n"
-                                                )
-                                            else:
-                                                fileText = (
-                                                    fileText
-                                                    + word.split("  [")[0]
-                                                    + "\n"
-                                                )
-
-                                except Exception as e:
-                                    self._stderr.println("fileWriteWords 4")
-                                    self._stderr.println(e)
-
-                                # Write words to file if there were any
-                                if fileText != "":
-                                    fileText = "\n".join(sorted(set(fileText.split())))
-                                    fileName = os.path.expanduser(
-                                        self.getFilePath(root) + "_words.txt"
+                                fileName = os.path.expanduser(
+                                    self.getFilePath(root) + "_words.txt"
+                                )
+                                self.txtDebug.text = "Writing file " + fileName
+                                with open(fileName, "w") as f:
+                                    f.write(
+                                        "\n".join(sorted(lines)).encode("UTF-8") + "\n"
                                     )
-                                    self.txtDebug.text = "Writing file " + fileName
-                                    with open(fileName, "w") as f:
-                                        try:
-                                            f.write(fileText)
-                                            f.write("\n".encode("UTF-8"))
-                                            f.close
-                                        except Exception as e:
-                                            self._stderr.println("fileWriteWords 5")
-                                            self._stderr.println(e)
+
             except IOError as e:
                 self._stderr.println(
                     "There is a problem with the Save directory "
@@ -4878,11 +4840,14 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             for param in js_params:
                 self.checkIfCancel()
                 if param and param.group():
-                    parameter = param.group().strip()
-                    parameter = parameter.rstrip(":")
-                    parameter = parameter.replace("'", "").replace('"', "")
-                    parameter = parameter.replace("[", "").replace("]", "")
-                    self.addParameter(parameter, "Tentative", "RESPONSE")
+                    parameter = param.group().strip().rstrip(":").strip()
+                    before = jsonString[max(0, param.start() - 30) : param.start()]
+                    if self.REGEX_JSNAME.search(
+                        parameter
+                    ) and not self.REGEX_NOTJSNAME.search(before):
+                        self.addParameter(
+                            parameter.strip("'\""), "Tentative", "RESPONSE"
+                        )
         except Exception as e:
             if not self.flagCANCEL:
                 self._stderr.println("process_json_string 1")
@@ -5039,7 +5004,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                                 self._stderr.println(e)
 
                     # If the mime type is HTML (or JAVASCRIPT becuase it could be building HTML) then get <input> OR <textarea> name and id values, and meta tag names
-                    elif mimeType == "HTML" or mimeType == "JAVASCRIPT":
+                    elif mimeType in ("HTML", "JAVASCRIPT", "SCRIPT"):
 
                         if self.cbParamInputField.isSelected():
                             # Get Input field name and id attributes
@@ -5301,12 +5266,19 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             self._stderr.println("ERROR truncate_long_lines 1")
             self._stderr.println(e)
 
-    def safe_regex_findall(self, pattern, string, timeout=DEFAULT_REGEX_TIMEOUT):
+    def safe_regex_findall(
+        self, pattern, string, timeout=DEFAULT_REGEX_TIMEOUT, isStart=True, isEnd=True
+    ):
         """
         Runs regex search and returns matches.
+        If the string is a chunk of something larger, leave out any match that touches where it was cut, because it may not be complete. The overlap means the complete match is found in another chunk.
         """
         try:
-            return [m.group(0) for m in pattern.finditer(string)]
+            return [
+                m.group(0)
+                for m in pattern.finditer(string)
+                if (isStart or m.start() > 0) and (isEnd or m.end() < len(string))
+            ]
         except Exception:
             return []
 
@@ -5337,13 +5309,18 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 chunk = string[chunk_start:chunk_end]
 
                 # Process this chunk
-                chunk_matches = self.safe_regex_findall(pattern, chunk, timeout)
+                isEnd = chunk_end == content_length
+                chunk_matches = self.safe_regex_findall(
+                    pattern, chunk, timeout, chunk_start == 0, isEnd
+                )
 
                 # Add matches from this chunk
                 if isinstance(chunk_matches, list):
                     all_matches.extend(chunk_matches)
 
-                # Move to next chunk with overlap
+                # Move to next chunk with overlap, unless that was the last one
+                if isEnd:
+                    break
                 chunk_start += CHUNK_SIZE - CHUNK_OVERLAP
 
             # Remove duplicates by converting to set and back to list
@@ -5356,6 +5333,32 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
             # Fall back to regular processing
             return self.safe_regex_findall(pattern, string, timeout)
+
+    def encodeNonAscii(self, text):
+        """
+        URL encode any characters that aren't ASCII, and leave everything else as it is
+        """
+        if self.REGEX_NONASCII.search(text) is None:
+            return text
+        if isinstance(text, unicode):
+            text = text.encode("utf-8")
+        return self.REGEX_NONASCII.sub(lambda m: "%%%02X" % ord(m.group()), text)
+
+    def encodeLink(self, link):
+        """
+        URL encode any characters in a link that aren't ASCII. If they are in the domain then convert it to the xn-- version, because that is what is needed to request it.
+        """
+        parts = self.REGEX_LINKPARTS.match(link)
+        if parts and (
+            self.REGEX_NONASCII.search(parts.group(2)) or "%" in parts.group(2)
+        ):
+            try:
+                host = urllib.unquote(self.encodeNonAscii(parts.group(2)))
+                host = IDN.toASCII(host.decode("utf-8"))
+                link = parts.group(1) + str(host) + parts.group(3)
+            except (Exception, JavaException):
+                pass
+        return self.encodeNonAscii(link)
 
     def getResponseLinks(self):
         """
@@ -5381,7 +5384,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             # Replace occurrences of HTML entity &quot; with an actual double quote
             body = body.replace("&quot;", '"')
             # Replace occurrences of HTML entity &nbsp; with an actual space
-            body = body.replace("&nbsp;", " ")
+            body = body.replace("&nbsp;", " ").replace(unichr(0xA0), " ")
 
             try:
                 search = header.replace(" ", "\n").encode("utf-8") + body.encode(
@@ -5420,57 +5423,66 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                         # - domain with less than 3 chars before tld
                         # - domaina that start with _
                         # - suffix 'call','skin','menu','style','rest','next'
-                        # - domains 'this','self','target','value','values','prop','properties','proparray','useragent','rect','paddiing','style','rule','bound','child','global','element','div','prototype','event','feature','path'
+                        # - domains 'this','self','console','log','logger','props','target','value','values','prop','properties','proparray','useragent','rect','paddiing','style','rule','bound','child','global','element','div','prototype','event','feature','path'
                         # - suffix is 'js' and domain is NOT 'map'
                         # - domains with TLDs that arent in the COMMON_TLDS list
-                        valid_extra_keys = [
-                            "//" + key
-                            for key in extra_keys
-                            if tldextract.extract(key).suffix
-                            and tldextract.extract(key).suffix.lower()
-                            not in (
-                                "call",
-                                "skin",
-                                "menu",
-                                "style",
-                                "rest",
-                                "next",
-                                "top",
-                            )
-                            and len(tldextract.extract(key).domain) > 2
-                            and not tldextract.extract(key).domain.startswith("_")
-                            and tldextract.extract(key).domain.lower()
-                            not in (
-                                "this",
-                                "self",
-                                "target",
-                                "value",
-                                "values",
-                                "prop",
-                                "properties",
-                                "proparray",
-                                "useragent",
-                                "rect",
-                                "paddiing",
-                                "style",
-                                "rule",
-                                "bound",
-                                "child",
-                                "global",
-                                "element",
-                                "div",
-                                "prototype",
-                                "event",
-                                "feature",
-                                "path",
-                            )
-                            and not (
-                                tldextract.extract(key).suffix.lower() == "map"
-                                and tldextract.extract(key).domain.lower() != "js"
-                            )
-                            and ("." + tldextract.extract(key).suffix.lower())
-                            in ["." + suffix for suffix in COMMON_TLDS]
-                        ]
+                        # - code or data that looks like a domain (see REGEX_NOTLINK)
+                        valid_extra_keys = []
+                        for key in set(extra_keys):
+                            host, slash, path = key.partition("/")
+                            host = self.REGEX_NOTDOMAIN.sub("", host)
+                            key = self.encodeLink("//" + host + slash + path)
+                            if self.REGEX_NOTLINK.search(key[2:]):
+                                continue
+                            extracted = tldextract.extract(key[2:])
+                            suffix = extracted.suffix.lower()
+                            domain = extracted.domain.lower()
+                            if (
+                                suffix in COMMON_TLDS
+                                and suffix
+                                not in (
+                                    "call",
+                                    "skin",
+                                    "menu",
+                                    "style",
+                                    "rest",
+                                    "next",
+                                    "top",
+                                )
+                                and len(domain) > 2
+                                and not domain.startswith("_")
+                                and domain
+                                not in (
+                                    "this",
+                                    "self",
+                                    "console",
+                                    "log",
+                                    "logger",
+                                    "props",
+                                    "target",
+                                    "value",
+                                    "values",
+                                    "prop",
+                                    "properties",
+                                    "proparray",
+                                    "useragent",
+                                    "rect",
+                                    "paddiing",
+                                    "style",
+                                    "rule",
+                                    "bound",
+                                    "child",
+                                    "global",
+                                    "element",
+                                    "div",
+                                    "prototype",
+                                    "event",
+                                    "feature",
+                                    "path",
+                                )
+                                and not (suffix == "map" and domain != "js")
+                            ):
+                                valid_extra_keys.append(key)
 
                         # Add extra keys
                         link_keys.extend(valid_extra_keys)
@@ -5538,6 +5550,20 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
                 except Exception as e:
                     self._stderr.println("getResponseParams 6")
+                    self._stderr.println(e)
+
+                # Get the source map from a "//# sourceMappingURL" comment. It is relative to the URL of the response
+                try:
+                    for key in self.REGEX_SOURCEMAPURL.findall(search):
+                        if not key.lower().startswith("data:"):
+                            link_keys.append(
+                                urljoin(
+                                    self.encodeNonAscii(responseUrl),
+                                    self.encodeNonAscii(key),
+                                )
+                            )
+                except Exception as e:
+                    self._stderr.println("getResponseLinks 5")
                     self._stderr.println(e)
 
                 # Remove duplicates
@@ -5631,23 +5657,8 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                             if link[0] == "." and link[1] != "." and link[1] != "/":
                                 link = link[1:]
 
-                            # If the link found is for a .js.map file then put the full .map URL in the list
-                            if link.find("//# sourceMappingURL") >= 0:
-
-                                # Get .map link after the =
-                                firstpos = link.rfind("=")
-                                lastpos = link.find("\n")
-                                if lastpos <= 0:
-                                    lastpos = len(link)
-                                mapFile = link[firstpos + 1 : lastpos]
-
-                                # Get the response url up to last /
-                                lastpos = responseUrl.rfind("/")
-                                mapPath = responseUrl[0 : lastpos + 1]
-
-                                # Add them to get link of js.map and add to list
-                                link = mapPath + mapFile
-                                link = link.replace("\n", "")
+                            # URL encode any characters that aren't ASCII
+                            link = self.encodeLink(link)
 
                             # Determine if Link should be included
                             include = self.includeLink(link)
@@ -5705,7 +5716,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         try:
             # See if the SourceMap header exists
             try:
-                mapFile = self.REGEX_SOURCEMAP.findall(header)[0]
+                mapFile = self.REGEX_SOURCEMAP.findall(header)[0].strip()
             except:
                 mapFile = ""
             # If a map file was found in the response, then add a link for it
@@ -5734,7 +5745,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 # If it's a content type we want to retrieve words from then search
                 if (
                     mimeType in ("HTML", "XML", "JSON", "PLAIN")
-                    or contentType.lower() in DEFAULT_WORDS_CONTENT_TYPES
+                    or contentType.lower() in DEFAULT_WORDS_CONTENT_TYPES.split(",")
                 ) and responseUrl.lower().find(".js.map") < 0:
 
                     body = self.currentReqResp.getResponseBody()
@@ -5790,16 +5801,14 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                             allText = allText + tag["content"] + " "
 
                     # Get words from link tag titles
-                    for tag in soup.find_all("link", content=True):
+                    for tag in soup.find_all("link", title=True):
                         self.checkIfCancel()
-                        if tag.get("rel", "") in [
-                            "alternate",
-                            "index",
-                            "start",
-                            "prev",
-                            "next",
-                            "search",
-                        ]:
+                        # The rel attribute can have more than one value, so it's a list
+                        if any(
+                            rel.lower()
+                            in ("alternate", "index", "start", "prev", "next", "search")
+                            for rel in tag.get("rel", [])
+                        ):
                             allText = allText + tag["title"] + " "
 
                     # Get words from any "alt" attribute of images if required
@@ -5841,19 +5850,21 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                             print("  getResponseWords word: " + word)
 
                         # Ignore certain words if found in robots.txt
-                        if responseUrl.lower().find("robots.txt") > 0 and word in (
+                        if responseUrl.lower().find(
+                            "robots.txt"
+                        ) > 0 and word.lower() in (
                             "allow",
                             "disallow",
                             "sitemap",
-                            "user-agent",
+                            "user",
+                            "agent",
                         ):
                             continue
-                        word = self.sanitizeWord(word)
-                        self.checkIfCancel()
 
-                        # If "Include word with digits" is checked, only proceed with word if it has no digits
-                        if not (
-                            self.cbWordDigits and any(char.isdigit() for char in word)
+                        # If the word has digits, only proceed if "Include words with digits" is checked and it isn't a random string
+                        if not any(char.isdigit() for char in word) or (
+                            self.cbWordDigits.isSelected()
+                            and self.REGEX_WORDDIGITS.search(word)
                         ):
 
                             if word.upper().isupper():
@@ -5882,16 +5893,12 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                                     and word.lower() not in self.lstStopWords
                                     and lengthValid
                                 ):
-                                    self.word_list.add(word)
-                                    self.wordUrl_list.add(
-                                        word + "  [" + responseUrl + "]"
-                                    )
+                                    self.storeWord(word, responseUrl)
                                     if (
                                         self.cbWordLower.isSelected()
                                         and word != word.lower()
                                     ):
-                                        self.word_list.add(word.lower())
-                                        self.wordUrl_list.add(word.lower() + "  [GAP]")
+                                        self.storeWord(word.lower(), "GAP")
                                     # If "Create singluar/plural words" option is checked, check if there is a singular/plural word to add
                                     if self.cbWordPlurals.isSelected():
                                         newWord = self.processPlural(word)
@@ -5900,16 +5907,12 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                                             and len(newWord) >= minLen
                                             and newWord.lower() not in self.lstStopWords
                                         ):
-                                            self.word_list.add(newWord)
-                                            self.wordUrl_list.add(newWord + "  [GAP]")
+                                            self.storeWord(newWord, "GAP")
                                             if (
                                                 self.cbWordLower.isSelected()
                                                 and newWord != newWord.lower()
                                             ):
-                                                self.word_list.add(newWord.lower())
-                                                self.wordUrl_list.add(
-                                                    newWord.lower() + "  [GAP]"
-                                                )
+                                                self.storeWord(newWord.lower(), "GAP")
                                             # If the original word was uppercase and didn't end in "S" but the new one does, also add the original word with a lower case "s"
                                             if (
                                                 self.cbWordLower.isSelected()
@@ -5919,9 +5922,8 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                                             ):
                                                 additionalWord = word + "s"
                                                 if len(additionalWord) >= minLen:
-                                                    self.word_list.add(additionalWord)
-                                                    self.wordUrl_list.add(
-                                                        additionalWord + "  [GAP]"
+                                                    self.storeWord(
+                                                        additionalWord, "GAP"
                                                     )
         except Exception as e:
             if not self.flagCANCEL:
@@ -5999,8 +6001,8 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             # then there will not be a new word
             if (
                 len(word) > 30
-                or (any(char.isdigit() for char in word) and len(word) > 10)
-                or word[-4:] == "ous"
+                or any(char.isdigit() for char in word)
+                or word[-3:] == "ous"
             ):
                 newWord = ""
             # If word ends in "xes", "oes" or "sses" then remove the last "es" for the new word
@@ -6011,9 +6013,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                 # If there is 1 letter before "ies" then the new word will just end "ie"
                 if len(word) == 4:
                     if originalWord.isupper():
-                        newWord = originalWord[1] + "IE"
+                        newWord = originalWord[0] + "IE"
                     else:
-                        newWord = originalWord[1] + "ie"
+                        newWord = originalWord[0] + "ie"
                 else:  # the new word will just have "ies" replaced with "y"
                     if originalWord.isupper():
                         newWord = originalWord[:-3] + "Y"
@@ -6025,8 +6027,8 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
             # Process Singular and get a new word for plural
 
-            # If word ends in "x","o" or "ss" then add "es" for the new word
-            elif word[-1:] in ["x", "o"] or word[-2:] == "ss":
+            # If word ends in "x" or "ss" then add "es" for the new word
+            elif word[-1:] == "x" or word[-2:] == "ss":
                 if originalWord.isupper():
                     newWord = originalWord + "ES"
                 else:
@@ -6040,9 +6042,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             # If word ends in "o" and not prefixed by a vowel, then add "es" to get a new plural
             elif word[-1:] == "o" and word[-2:-1] not in ["a", "e", "i", "o", "u"]:
                 if originalWord.isupper():
-                    newWord = originalWord[:-1] + "ES"
+                    newWord = originalWord + "ES"
                 else:
-                    newWord = originalWord[:-1] + "es"
+                    newWord = originalWord + "es"
             # Else just add an "s" to get a new plural word
             else:
                 if originalWord.isupper():
@@ -6069,22 +6071,8 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
 
         try:
             # If the link contains any non ASCII characters, then url encode them
-            try:
-                url.encode("ascii")
-            except:
-                try:
-                    url = urllib.quote(url.encode("utf8", safe=":/"))
-                    url = url.replace("%C3%83%C2%82%C3%82%C2%A0", " ").strip()
-                except:
-                    url = ""
-            try:
-                origin.encode("ascii")
-            except:
-                try:
-                    origin = urllib.quote(origin.encode("utf8", safe=":/"))
-                    origin = origin.replace("%C3%83%C2%82%C3%82%C2%A0", " ").strip()
-                except:
-                    origin = ""
+            url = self.encodeLink(url)
+            origin = self.encodeNonAscii(origin)
 
             if url != "":
                 allUrls = set()
@@ -6183,6 +6171,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         Determine the vulnerability types of the "Sus" parameter passed
         """
         self.txtDebugDetail.text = "getSusVulnTypes: " + param
+
+        # All the SUS_ lists are lower case, so ignore the case of the parameter
+        param = param.lower()
 
         types = ""
         typesMin = ""
@@ -6311,7 +6302,10 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
                                             confidence=confidence,
                                         )
 
-                                except Exception as e:
+                                except CancelGAPRequested:
+                                    # The run will stop at the next check. It doesn't mean Issues can't be raised
+                                    return
+                                except (Exception, JavaException) as e:
                                     if _debug:
                                         self._stderr.println("checkSusParams 2")
                                         self._stderr.println(str(e))
@@ -6463,6 +6457,15 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             self._stderr.println("sanitizeWord 1")
             self._stderr.println(e)
 
+    def storeWord(self, word, origin):
+        """
+        Add a word from a response to the lists, URL encoding any characters that aren't ASCII
+        """
+        word = self.sanitizeWord(word)
+        if word:
+            self.word_list.add(word)
+            self.wordUrl_list.add(word + "  [" + self.encodeNonAscii(origin) + "]")
+
     def addWord(self, word, origin):
         """
         Determine whether to add a word to the wordlist depending on ticked options
@@ -6539,7 +6542,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
         """
         Create a Burp issue if one has not been raised already.
         Each issue is assigned a GAP signature hash and if it exists in the local collection we won't create again.
-        If it doesn't exist in the local collection then we search Burps Scan Issues and then add to local collection if we find it.
+        An issue is raised once per parameter for each URL.
         No excpetion handling exists in this function because we want the error raised up, to determine whether to output the issue details to the extension output instead of raising an Issue.
         """
         self.txtDebugDetail.text = "createIssue: " + issue_detail
@@ -6550,26 +6553,39 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab, IExtensionStateList
             Confidence=confidence,
         )
 
-        # If the issue has already been seen since GAP was loaded then just return,
-        # else add it to the list of raised issue signatures
-        if custom_issue.Signature in self.raisedIssues:
-            return
-        else:
-            self.raisedIssues.add(custom_issue.Signature)
+        # The first time a host is seen, get any GAP issues that Burp already has for it (e.g. from when the project was last open).
+        # This is only done once per host because going through Burps scan issues can be very slow
+        url = http_message.getUrl()
+        host = url.getProtocol() + "://" + url.getHost()
+        if host not in self.issueHosts:
+            for issue in self._callbacks.getScanIssues(host):
+                self.checkIfCancel()
+                signature = custom_issue.getSignature(issue)
+                if signature != "":
+                    self.raisedIssues.add(self.getIssueKey(signature, issue.getUrl()))
+            self.issueHosts.add(host)
 
-        # Check if the current issue already exists in Burps scan issues
-        rawUrl = http_message.url
-        url = rawUrl.getProtocol() + "://" + rawUrl.getHost() + rawUrl.getPath()
-        for issue in self._callbacks.getScanIssues(url):
-            self.checkIfCancel()
-            # If a match was found, addd it to the local collection so we don't have to keep iterating through Burps scan collection because it can be very slow
-            signature = custom_issue.isDuplicate(issue)
-            if signature != "":
-                self.raisedIssues.add(signature)
-                if _debug:
-                    print("Duplicate issue: {}".format(custom_issue.IssueDetail))
-                return
+        # If the issue has already been raised for this URL then just return, else raise it
+        issueKey = self.getIssueKey(custom_issue.Signature, url)
+        if issueKey in self.raisedIssues:
+            if _debug:
+                print("Duplicate issue: {}".format(custom_issue.IssueDetail))
+            return
         self._callbacks.addScanIssue(custom_issue)
+        self.raisedIssues.add(issueKey)
+
+    def getIssueKey(self, signature, url):
+        """
+        Identifies an issue for a URL, ignoring the query string (and the port if it's the standard one)
+        """
+        port = url.getPort()
+        return "{} {}://{}{}{}".format(
+            signature,
+            url.getProtocol(),
+            url.getHost(),
+            "" if port in (-1, url.getDefaultPort()) else ":" + str(port),
+            self.encodeNonAscii(url.getPath()),
+        )
 
 
 class CancelGAPRequested(Exception):
@@ -6577,22 +6593,34 @@ class CancelGAPRequested(Exception):
 
 
 class ReqResp:
-    REGEX_CONTENTTYPE = re.compile(r"Content-Type:[^\n|$]*", re.IGNORECASE)
+    REGEX_CONTENTTYPE = re.compile(r"Content-Type:[^\r|\n|$]*", re.IGNORECASE)
+    REGEX_CHARSET = re.compile(
+        r"charset\s{0,5}=\s{0,5}[\"']?([\w.:-]{1,50})", re.IGNORECASE
+    )
+    REGEX_NONASCII = re.compile(r"[^\x00-\x7f]")
     REGEX_PORT80 = re.compile(r":80[^0-9]")
     REGEX_PORT443 = re.compile(r":443[^0-9]")
     REGEX_PORTSUB80 = re.compile(r":80")
     REGEX_PORTSUB443 = re.compile(r":443")
 
     def __init__(self, http_message, helpers, stderr):
+        # Set defaults first, so everything has a value even if there is a problem with part of the message
+        self.httpMessage = http_message
+        self.httpRequest = None
+        self.httpResponse = None
+        self.request = None
+        self.requestUrl = ""
+        self.requestParams = []
+        self.requestBody = ""
+        self.response = None
+        self.responseString = ""
+        self.responseHeaders = ""
+        self.responseBody = ""
+        self.responseMIMEType = ""
+        self.responseContentType = ""
         try:
-            self.REGEX_CONTENTTYPE = re.compile(
-                r"Content-Type:[^\r|\n|$]*", re.IGNORECASE
-            )
-            self.httpMessage = http_message
-            self.httpRequest = http_message.getRequest()
-            self.httpResponse = http_message.getResponse()
-            if self.httpRequest:
-                self.request = helpers.analyzeRequest(self.httpRequest)
+            httpRequest = http_message.getRequest()
+            if httpRequest:
                 url = self.httpMessage.getUrl().toString()
                 if url.find(":443") > 0:
                     if (
@@ -6607,22 +6635,19 @@ class ReqResp:
                     ):
                         url = self.REGEX_PORTSUB80.sub("", url, 1)
                 self.requestUrl = url
+                self.httpRequest = httpRequest
+                self.request = helpers.analyzeRequest(httpRequest)
                 self.requestParams = self.request.getParameters()[0:]
-                resquestString = helpers.bytesToString(self.httpRequest)
+                resquestString = helpers.bytesToString(httpRequest)
                 bodyOffset = self.request.getBodyOffset()
                 self.requestBody = resquestString[bodyOffset:]
-            else:
-                self.request = None
-                self.requestUrl = ""
-                self.requestParams = ""
-                self.requestBody = ""
 
-            if self.httpResponse:
-                self.response = helpers.analyzeResponse(self.httpResponse)
-                self.responseString = helpers.bytesToString(self.httpResponse)
+            httpResponse = http_message.getResponse()
+            if httpResponse:
+                self.response = helpers.analyzeResponse(httpResponse)
+                self.responseString = helpers.bytesToString(httpResponse)
                 bodyOffset = self.response.getBodyOffset()
                 self.responseHeaders = self.responseString[:bodyOffset]
-                self.responseBody = self.responseString[bodyOffset:]
                 try:
                     mime = self.response.getStatedMimeType()
                 except:
@@ -6633,20 +6658,35 @@ class ReqResp:
                         self.REGEX_CONTENTTYPE.search(self.responseHeaders).group()
                     )
                     # If content-type is in format like "text/plain; charset=utf-8", then just select the first part
-                    contentType = contentType.strip().split(" ")[1].split(";")[0]
+                    contentType = contentType.split(":", 1)[1].split(";")[0]
                 except:
                     contentType = ""
                 self.responseContentType = contentType.strip()
-            else:
-                self.response = None
-                self.responseString = ""
-                self.responseHeaders = None
-                self.responseBody = ""
-                self.responseMIMEType = ""
-                self.responseContentType = ""
-        except Exception as e:
+                self.responseBody = self.decodeBody(self.responseString[bodyOffset:])
+                self.httpResponse = httpResponse
+        except (Exception, JavaException) as e:
             stderr.println("ReqResp.__init__ 1")
             stderr.println(e)
+
+    def decodeBody(self, body):
+        """
+        Burp returns each byte of the response as a separate character, so characters that aren't ASCII (e.g. accented letters) need to be decoded.
+        Use the character set in the Content-Type header, or UTF-8 if there isn't one. If it can't be decoded then leave it as it is
+        """
+        if self.REGEX_NONASCII.search(body) is None:
+            return body
+        contentType = self.REGEX_CONTENTTYPE.search(self.responseHeaders)
+        charset = self.REGEX_CHARSET.search(contentType.group() if contentType else "")
+        if charset is not None:
+            try:
+                return body.encode("latin-1").decode(charset.group(1), "replace")
+            except:
+                # The character set isn't known, so try UTF-8 instead
+                pass
+        try:
+            return body.encode("latin-1").decode("utf-8")
+        except:
+            return body
 
     def isRequest(self):
         if self.httpRequest:
@@ -6793,7 +6833,7 @@ class OutputMouseListener(MouseListener):
             event.getButton() == MouseEvent.BUTTON3
             and not IS_RUNNING
             and self.text_area.getText() != ""
-            and self.text_area.getText() != "CANCELLED"
+            and not self.text_area.getText().startswith(("CANCELLED", "FAILED"))
             and not self.text_area.getText().startswith("NO PARAMETERS FOUND")
             and not self.text_area.getText().startswith("NO WORDS FOUND")
             and not self.text_area.getText().startswith("NO LINKS FOUND")
@@ -7148,13 +7188,12 @@ class CustomIssue(IScanIssue):
         self.IssueDetail += block
         return sig
 
-    def isDuplicate(self, issue):
-
-        if issue.issueDetail is not None:
-            m = re.search(r"\[GAP:([^\]]+)\]", issue.issueDetail)
-            if m and m.group(1) == self.Signature:
-                return m.group(1)
-        return ""
+    def getSignature(self, issue):
+        """
+        Get the GAP signature of an existing issue, or blank if it wasn't raised by GAP
+        """
+        m = re.search(r"\[GAP:([^\]]+)\]", issue.getIssueDetail() or "")
+        return m.group(1) if m else ""
 
     def getHttpMessages(self):
 

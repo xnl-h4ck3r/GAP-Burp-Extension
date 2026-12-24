@@ -37,7 +37,7 @@ When the GAP Mode of Parameters is selected then GAP will try to find as many po
 
 <ul>
 <li><b>Include URL path words?</b> - The words in the response URL path are included as potential parameters if the URL is in scope.</li>
-<li><b>Report "sus" parameters?</b> - If a "sus" parameter is identified, a Burp custom Issue will be raised (unavailable in Burp Community Edition). There will be no markers in the Request/Response of the Issue showing where the named parameter can be found because including this functionality seriously increases the time GAP can take to run, so this is not a feature at the moment. For Burp Community Edition, the details of the parameter will be written to the extension output.</b></li>
+<li><b>Report "sus" parameters?</b> - If a "sus" parameter is identified, a Burp custom Issue will be raised (unavailable in Burp Community Edition). There will be no markers in the Request/Response of the Issue showing where the named parameter can be found because including this functionality seriously increases the time GAP can take to run, so this is not a feature at the moment. For Burp Community Edition, the details of the parameter will be written to the extension output. An Issue is raised once per parameter for each URL.</li>
 <li><b>Inc. Tentative?</b> - If a "sus" parameter is identified, the <b>Report "sus" parameters</b> option is checked, and the confidence is <b>Tentative</b>, this option determines whether it is raised or not.</li>
 </ul>
 
@@ -94,7 +94,7 @@ When the GAP Mode of Words is selected then GAP will produce a target specific w
 <li><b>Create singular/plural word?</b> - If checked, then for each word found, a suitable singular or plural version will also be added to the output.</li>
 <li><b>Include HTML comments?</b> - If checked, all words within HTML comments will be considered.</li>
 <li><b>Include IMG ALT attribute?</b> -If checked, all words with the <code>ALT</code> attribute of <code>IMG</code> tags will be considered.</li>
-<li><b>Include words with digits?</b> - If un-checked, then any words with numeric digits will be excluded from output.</li>
+<li><b>Include words with digits?</b> - If un-checked, then any words with numeric digits will be excluded from output. If checked, words found in responses are only included if they have a number at the start or end, e.g. <code>oauth2</code>, because others are usually random strings.</li>
 <li><b>Include URL path words?</b> - Any path words in selected links will be added as words.</li>
 <li><b>Include potential params</b> - This option is only shown if the Parameters Mode is enabled. If selected, all potential params will also be added to the word list.</li>
 <li><b>Word length: MINIMUM</b> - The minimum length of words that will be output (this excludes plurals of minimum length words). This can be a minimum of 3.</li>
@@ -174,7 +174,7 @@ Any changes made to the configuration settings of GAP can be saved for future us
 If for any reason you want to revert to the default configuration options, you can click the <b>Restore defaults</b> button.
 <p>
 <h1>Troubleshooting and Feedback</h1>
-<p>It is hard to design GAP to display all controls for all screen resolutions and font sizes. I have tried to deal with the most common setups, but if you find you cannot see all the controls, you can hold down the <code>Ctrl</code> button and click the GAP logo header image to remove it to make more space.</p>
+<p>It is hard to design GAP to display all controls for all screen resolutions and font sizes. I have tried to deal with the most common setups.</p>
 If you have any problems with GAP, you can report an issue on Github. Before you report an issue, please look at the <b>Extender -> Extensions</b> tab in Burp, click on the GAP extension in the list and include details of any output displayed on the <b>Errors</b> tab with your issue. If you know of a parameter or link that you believe GAP should/shouldn't have identified then please provide as much info as possible, e.g. the options you had selected, the relevant endpoint, etc. <br>
 
 <p>
@@ -185,7 +185,7 @@ If you run GAP for one or more targets from the Site Map view, don't have them e
 
 If you want to run GAP on one of more specific requests, do not select them from the Site Map tree view. It will be a lot quicker to run it from the Site Map Contents view if possible, or from proxy history.
 
-It is hard to design GAP to display all controls for all screen resolutions and font sizes. I have tried to deal with the most common setups, but if you find you cannot see all the controls, you can hold down the <code>Ctrl</code> button and click the GAP logo header image to remove it to make more space.</p>
+It is hard to design GAP to display all controls for all screen resolutions and font sizes. I have tried to deal with the most common setups.</p>
 
 <p>
 <h1></h1>
